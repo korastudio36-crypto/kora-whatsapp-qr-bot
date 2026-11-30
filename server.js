@@ -16,7 +16,7 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const AI_PROVIDER = process.env.AI_PROVIDER || (process.env.GROQ_API_KEY ? "groq" : "gemini");
 const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
-const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
+const GROQ_MODEL = process.env.GROQ_MODEL || "qwen/qwen3.8-27b";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash-lite";
 const SUPABASE_URL = process.env.SUPABASE_URL || "https://jdouwkmrewevbtskybsu.supabase.co";
@@ -80,7 +80,7 @@ async function callAI(jid, userText) {
             model: GROQ_MODEL,
             messages,
             temperature: 0.6,
-            max_tokens: 280,
+            max_tokens: 450,
           }),
         });
         const data = await res.json();
@@ -146,6 +146,12 @@ async function connectToWhatsApp() {
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: true,
+    browser: ["Kora Studio Bot", "Chrome", "122.0.0.0"],
+    syncFullHistory: false,
+    keepAliveIntervalMs: 25000,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+    markOnlineOnConnect: true,
   });
 
   sock.ev.on("creds.update", saveCreds);
