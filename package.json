@@ -1,0 +1,15 @@
+{
+  "name": "kora-whatsapp-qr-bot",
+  "version": "1.0.0",
+  "description": "Servidor WhatsApp 24/7 con código QR, Gemini 3.8 Flash e integración Render + UptimeRobot",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.12",
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4",
+    "pino": "^9.6.0"
+  }
+}

@@ -1,0 +1,214 @@
+const express = require("express");
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+} = require("@whiskeysockets/baileys");
+const pino = require("pino");
+const QRCode = require("qrcode");
+const path = require("path");
+const fs = require("fs");
+
+const app = express();
+app.use(express.json());
+
+const PORT = process.env.PORT || 3000;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const SYSTEM_PROMPT =
+  process.env.SYSTEM_PROMPT ||
+  "Eres el asistente virtual oficial de atención al cliente de Kora Studio. Eres amable, profesional y resuelves consultas de clientes para cerrar ventas o citas. Si piden precios o catálogo, bríndales la información con entusiasmo.";
+
+let qrCodeDataURL = "";
+let isConnected = false;
+let userPhone = "";
+let sock = null;
+
+// Saludo según hora local
+function getGreeting() {
+  const h = new Date().getHours();
+  if (h >= 5 && h < 12) return "¡Buenos días!";
+  if (h >= 12 && h < 19) return "¡Buenas tardes!";
+  return "¡Buenas noches!";
+}
+
+const repliedChats = new Set();
+
+async function callGemini(userText, isFirstMessage = false) {
+  if (!GEMINI_API_KEY) {
+    return `${isFirstMessage ? getGreeting() + " " : ""}¡Hola! Gracias por comunicarte con nosotros. ¿En qué podemos ayudarte hoy?`;
+  }
+
+  const greetingPrefix = isFirstMessage ? getGreeting() : "";
+  const instruction = greetingPrefix
+    ? `[INSTRUCCIÓN OBLIGATORIA: Es el primer mensaje del cliente. Inicia tu respuesta exactamente con "${greetingPrefix}" y engancha de forma agradable al cliente.]\n`
+    : "";
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY.trim()}`;
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: `${instruction}Mensaje del cliente: ${userText}` }],
+          },
+        ],
+      }),
+    });
+    const data = await res.json();
+    return (
+      data.candidates?.[0]?.content?.parts?.[0]?.text ||
+      "¡Hola! Recibimos tu mensaje con gusto. ¿En qué podemos asesorarte?"
+    );
+  } catch (err) {
+    console.error("Error en Gemini API:", err.message);
+    return "¡Hola! Gracias por contactarnos, en breve te brindamos todos los detalles.";
+  }
+}
+
+async function connectToWhatsApp() {
+  const authDir = path.join(__dirname, "auth_info_baileys");
+  if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true });
+
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion();
+
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    printQRInTerminal: true,
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      qrCodeDataURL = await QRCode.toDataURL(qr);
+      console.log("--> Nuevo Código QR generado para WhatsApp Web");
+    }
+
+    if (connection === "close") {
+      const shouldReconnect =
+        lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+      isConnected = false;
+      userPhone = "";
+      console.log("Conexión cerrada. Reconectando:", shouldReconnect);
+      if (shouldReconnect) {
+        setTimeout(connectToWhatsApp, 5000);
+      }
+    } else if (connection === "open") {
+      isConnected = true;
+      qrCodeDataURL = "";
+      userPhone = sock.user?.id ? sock.user.id.split(":")[0] : "Conectado";
+      console.log(" WhatsApp Conectado 24/7 con éxito como:", userPhone);
+    }
+  });
+
+  sock.ev.on("messages.upsert", async (m) => {
+    if (m.type !== "notify") return;
+    for (const msg of m.messages) {
+      if (msg.key.fromMe) continue;
+      const jid = msg.key.remoteJid;
+      if (!jid || jid.endsWith("@g.us")) continue; // Ignorar grupos por defecto
+
+      const text =
+        msg.message?.conversation ||
+        msg.message?.extendedTextMessage?.text ||
+        "";
+      if (!text.trim()) continue;
+
+      const isFirst = !repliedChats.has(jid);
+      repliedChats.add(jid);
+
+      console.log(`[Mensaje recibido de ${jid}]: ${text}`);
+
+      // Simular delay humano
+      await new Promise((r) => setTimeout(r, 2500));
+      await sock.sendPresenceUpdate("composing", jid);
+
+      const reply = await callGemini(text, isFirst);
+
+      await sock.sendMessage(jid, { text: reply });
+      await sock.sendPresenceUpdate("paused", jid);
+      console.log(`[Respondido a ${jid}]: ${reply.slice(0, 50)}...`);
+    }
+  });
+}
+
+// ─── RUTAS DEL SERVIDOR WEB ───
+
+// 1. Endpoint para UptimeRobot (Previene que Render se duerma cada 5 min)
+app.get("/ping", (req, res) => {
+  res.status(200).json({
+    status: "ok",
+    connected: isConnected,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// 2. Panel visual con el Código QR y Estado en vivo
+app.get("/", (req, res) => {
+  res.send(`
+    <!DOCTYPE html>
+    <html lang="es">
+    <head>
+      <meta charset="UTF-8">
+      <title>Kora Studio • Servidor WhatsApp 24/7</title>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <style>
+        body { background: #0c0d0e; color: #f4f4f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
+        .card { background: #141518; border: 1px solid rgba(255,255,255,0.1); border-radius: 20px; padding: 32px; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
+        .logo { font-size: 28px; font-weight: 900; letter-spacing: -0.5px; margin-bottom: 4px; }
+        .logo span { color: #10b981; }
+        .subtitle { color: #a1a1aa; font-size: 13px; margin-bottom: 24px; }
+        .badge { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 99px; font-size: 12px; font-weight: 700; margin-bottom: 20px; }
+        .connected { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+        .waiting { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+        .qr-box { background: white; padding: 16px; border-radius: 16px; display: inline-block; margin-bottom: 20px; }
+        .qr-box img { width: 220px; height: 220px; display: block; }
+        .info { font-size: 12px; color: #71717a; line-height: 1.5; margin-top: 16px; }
+        .btn-refresh { background: #27272a; color: white; border: none; padding: 8px 16px; border-radius: 8px; font-size: 12px; cursor: pointer; margin-top: 12px; }
+        .btn-refresh:hover { background: #3f3f46; }
+      </style>
+    </head>
+    <body>
+      <div class="card">
+        <div class="logo">KORA <span>STUDIO</span></div>
+        <div class="subtitle">Servidor WhatsApp 24/7 en la Nube</div>
+
+        ${
+          isConnected
+            ? `<div class="badge connected">🟢 Conectado: +${userPhone}</div>
+               <p style="font-size:14px; color:#e4e4e7;">Tu Bot con <strong>${GEMINI_MODEL}</strong> está respondiendo chats en tiempo real sin parar.</p>
+               <p class="info">UptimeRobot monitorea este servidor vía <code>/ping</code> para evitar que se apague.</p>`
+            : qrCodeDataURL
+            ? `<div class="badge waiting">🟡 Esperando Escaneo QR</div>
+               <div class="qr-box"><img src="${qrCodeDataURL}" alt="Escanear Código QR WhatsApp"></div>
+               <p style="font-size:13px; color:#e4e4e7;">Abre WhatsApp en tu celular &rarr; Dispositivos vinculados &rarr; Escanear código QR</p>
+               <button class="btn-refresh" onclick="location.reload()">↻ Actualizar QR</button>`
+            : `<div class="badge waiting">⏳ Iniciando motor de WhatsApp...</div>
+               <p class="info">Generando código QR, por favor recarga en unos segundos.</p>
+               <button class="btn-refresh" onclick="location.reload()">↻ Recargar</button>`
+        }
+
+        <div class="info">
+          Powered by Gemini 3.8 Flash • Render + UptimeRobot (100% Gratis)
+        </div>
+      </div>
+    </body>
+    </html>
+  `);
+});
+
+app.listen(PORT, () => {
+  console.log(`Servidor Kora WhatsApp QR corriendo en el puerto ${PORT}`);
+  connectToWhatsApp();
+});
