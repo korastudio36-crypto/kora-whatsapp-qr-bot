@@ -218,8 +218,9 @@ async function connectToWhatsApp() {
                 },
                 body: JSON.stringify([
                   {
+                    id: "in-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
                     from_phone: cleanPhone,
-                    from_name: `WhatsApp (+${cleanPhone})`,
+                    customer_name: `WhatsApp (+${cleanPhone})`,
                     message_text: combinedText,
                     direction: "inbound",
                     status: "bot_handled",
@@ -227,8 +228,9 @@ async function connectToWhatsApp() {
                     created_at: new Date().toISOString(),
                   },
                   {
+                    id: "out-" + (Date.now() + 1) + "-" + Math.random().toString(36).slice(2, 6),
                     from_phone: cleanPhone,
-                    from_name: "Kora Studio (Bot)",
+                    customer_name: "Kora Studio (Bot)",
                     message_text: reply,
                     direction: "outbound",
                     status: "sent",
@@ -322,8 +324,9 @@ app.post("/api/send", async (req, res) => {
         },
         body: JSON.stringify([
           {
+            id: "out-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
             from_phone: cleanNumber,
-            from_name: "Kora Studio (Panel)",
+            customer_name: "Kora Studio (Panel)",
             message_text: text,
             direction: "outbound",
             status: "sent",
