@@ -44,6 +44,9 @@ async function callGemini(jid, userText) {
     return null;
   }
 
+  // Soporte de lista de API Keys separadas por comas en Render
+  const keys = GEMINI_API_KEY.split(/[\n,;]+/).map((k) => k.trim()).filter(Boolean);
+
   const history = chatHistories.get(jid) || [];
   const isFirst = history.length === 0;
 
@@ -52,40 +55,45 @@ async function callGemini(jid, userText) {
     : `[INSTRUCCIÓN DE CONTINUIDAD]: Ya saludaste antes. NO vuelvas a decir Hola ni Buenos días/tardes/noches. Continúa la conversación de forma natural.\n`;
 
   const contents = [
-    ...history.slice(-8),
+    ...history.slice(-6),
     {
       role: "user",
       parts: [{ text: `${greetingInstruction}${userText}` }],
     },
   ];
 
-  try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY.trim()}`;
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      console.error("Error respuesta Gemini:", data.error?.message || res.status);
-      return null;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${key}`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents,
+          generationConfig: {
+            maxOutputTokens: 250, // Límite estricto para no gastar tokens
+            temperature: 0.6,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
+        const replyText = data.candidates[0].content.parts[0].text;
+        history.push({ role: "user", parts: [{ text: userText }] });
+        history.push({ role: "model", parts: [{ text: replyText }] });
+        chatHistories.set(jid, history.slice(-8));
+        return replyText;
+      } else {
+        console.warn(`Clave #${i + 1} de Render agotada:`, data.error?.message || res.status);
+      }
+    } catch (err) {
+      console.error(`Error con clave #${i + 1}:`, err.message);
     }
-
-    const replyText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (replyText) {
-      history.push({ role: "user", parts: [{ text: userText }] });
-      history.push({ role: "model", parts: [{ text: replyText }] });
-      chatHistories.set(jid, history.slice(-10));
-    }
-    return replyText || null;
-  } catch (err) {
-    console.error("Error de red en Gemini API:", err.message);
-    return null;
   }
+
+  return null;
 }
 
 async function connectToWhatsApp() {
