@@ -254,6 +254,105 @@ async function connectToWhatsApp() {
 
 // ─── RUTAS DEL SERVIDOR WEB ───
 
+// Endpoint para obtener todos los chats activos del WhatsApp conectado
+app.get("/api/chats", async (req, res) => {
+  if (!isConnected || !sock) {
+    return res.status(200).json({ ok: false, connected: false, chats: [] });
+  }
+
+  try {
+    const chats = [];
+    for (const [jid, history] of chatHistories.entries()) {
+      const cleanPhone = jid.split("@")[0];
+      const last = history[history.length - 1];
+      chats.push({
+        jid,
+        phone: cleanPhone,
+        name: `Cliente (+${cleanPhone})`,
+        lastMessage: last?.parts?.[0]?.text || "",
+        lastTime: new Date().toISOString(),
+        unread: false,
+        messages: history.map((h, i) => ({
+          id: `${jid}-${i}`,
+          direction: h.role === "model" ? "outbound" : "inbound",
+          message_text: h.parts?.[0]?.text || "",
+          created_at: new Date().toISOString(),
+          bot_handled: h.role === "model",
+        })),
+      });
+    }
+
+    res.status(200).json({ ok: true, connected: true, chats });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Endpoint para enviar mensajes directamente por WhatsApp desde el Panel Maestro
+app.post("/api/send", async (req, res) => {
+  if (!isConnected || !sock) {
+    return res.status(400).json({ ok: false, error: "WhatsApp no está conectado en el servidor." });
+  }
+
+  const { toPhone, text } = req.body;
+  if (!toPhone || !text) {
+    return res.status(400).json({ ok: false, error: "Falta toPhone o text." });
+  }
+
+  try {
+    const cleanNumber = toPhone.replace(/\D/g, "");
+    const jid = `${cleanNumber}@s.whatsapp.net`;
+
+    await sock.sendMessage(jid, { text });
+
+    // Guardar en historial en memoria
+    const history = chatHistories.get(jid) || [];
+    history.push({ role: "model", parts: [{ text }] });
+    chatHistories.set(jid, history.slice(-10));
+
+    // Guardar en Supabase para persistencia
+    try {
+      await fetch(`${SUPABASE_URL}/rest/v1/kora_wa_messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          Prefer: "return=minimal",
+        },
+        body: JSON.stringify([
+          {
+            from_phone: cleanNumber,
+            from_name: "Kora Studio (Panel)",
+            message_text: text,
+            direction: "outbound",
+            status: "sent",
+            bot_handled: false,
+            created_at: new Date().toISOString(),
+          },
+        ]),
+      });
+    } catch {}
+
+    res.status(200).json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Endpoint para pausar/reanudar el bot en un chat específico
+const pausedJids = new Set();
+app.post("/api/toggle-pause", (req, res) => {
+  const { jid } = req.body;
+  if (!jid) return res.status(400).json({ ok: false, error: "Falta jid" });
+  if (pausedJids.has(jid)) {
+    pausedJids.delete(jid);
+  } else {
+    pausedJids.add(jid);
+  }
+  res.status(200).json({ ok: true, paused: pausedJids.has(jid) });
+});
+
 app.get("/ping", (req, res) => {
   res.status(200).json({
     status: "ok",
