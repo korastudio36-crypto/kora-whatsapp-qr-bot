@@ -14,8 +14,13 @@ const app = express();
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
+const AI_PROVIDER = process.env.AI_PROVIDER || (process.env.GROQ_API_KEY ? "groq" : "gemini");
+const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
+const GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.1-8b-instant";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash-lite";
+const SUPABASE_URL = process.env.SUPABASE_URL || "https://jdouwkmrewevbtskybsu.supabase.co";
+const SUPABASE_KEY = process.env.SUPABASE_KEY || "sb_publishable_KIgCyxdJeHy36BLCXdrd9w_a_7DEhjy";
 const SYSTEM_PROMPT =
   process.env.SYSTEM_PROMPT ||
   "Eres el asistente virtual oficial de atención al cliente de Kora Studio. Eres amable, profesional y resuelves consultas de clientes para cerrar ventas o citas. Si piden precios o catálogo, bríndales la información con entusiasmo. Nunca repitas el saludo si ya saludaste antes en la conversación.";
@@ -38,58 +43,82 @@ function getGreeting() {
   return "¡Buenas noches!";
 }
 
-async function callGemini(jid, userText) {
-  if (!GEMINI_API_KEY) {
-    console.error("⚠️ FALTA GEMINI_API_KEY en Render Environment Variables");
-    return null;
-  }
-
-  // Soporte de lista de API Keys separadas por comas en Render
-  const keys = GEMINI_API_KEY.split(/[\n,;]+/).map((k) => k.trim()).filter(Boolean);
-
+async function callAI(jid, userText) {
   const history = chatHistories.get(jid) || [];
   const isFirst = history.length === 0;
-
   const greetingInstruction = isFirst
     ? `[INSTRUCCIÓN PRIMER MENSAJE]: Inicia tu respuesta exactamente con "${getGreeting()}" y engancha amablemente al cliente.\n`
     : `[INSTRUCCIÓN DE CONTINUIDAD]: Ya saludaste antes. NO vuelvas a decir Hola ni Buenos días/tardes/noches. Continúa la conversación de forma natural.\n`;
 
-  const contents = [
-    ...history.slice(-6),
-    {
-      role: "user",
-      parts: [{ text: `${greetingInstruction}${userText}` }],
-    },
-  ];
+  // 1. Si está configurado Groq (Llama 3 de Meta)
+  if (GROQ_API_KEY && (AI_PROVIDER === "groq" || !GEMINI_API_KEY)) {
+    const groqKeys = GROQ_API_KEY.split(/[\n,;]+/).map((k) => k.trim()).filter(Boolean);
+    const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
+      ...history.slice(-6).map((h) => ({ role: h.role === "model" ? "assistant" : "user", content: h.parts[0].text })),
+      { role: "user", content: `${greetingInstruction}${userText}` },
+    ];
 
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${key}`;
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-          contents,
-          generationConfig: {
-            maxOutputTokens: 250, // Límite estricto para no gastar tokens
-            temperature: 0.6,
+    for (let i = 0; i < groqKeys.length; i++) {
+      try {
+        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${groqKeys[i]}`,
           },
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
-        const replyText = data.candidates[0].content.parts[0].text;
-        history.push({ role: "user", parts: [{ text: userText }] });
-        history.push({ role: "model", parts: [{ text: replyText }] });
-        chatHistories.set(jid, history.slice(-8));
-        return replyText;
-      } else {
-        console.warn(`Clave #${i + 1} de Render agotada:`, data.error?.message || res.status);
+          body: JSON.stringify({
+            model: GROQ_MODEL,
+            messages,
+            temperature: 0.6,
+            max_tokens: 280,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && data.choices?.[0]?.message?.content) {
+          const replyText = data.choices[0].message.content;
+          history.push({ role: "user", parts: [{ text: userText }] });
+          history.push({ role: "model", parts: [{ text: replyText }] });
+          chatHistories.set(jid, history.slice(-8));
+          return replyText;
+        }
+      } catch (err) {
+        console.error(`Error con Groq clave #${i + 1}:`, err.message);
       }
-    } catch (err) {
-      console.error(`Error con clave #${i + 1}:`, err.message);
+    }
+  }
+
+  // 2. Fallback a Google Gemini
+  if (GEMINI_API_KEY) {
+    const keys = GEMINI_API_KEY.split(/[\n,;]+/).map((k) => k.trim()).filter(Boolean);
+    const contents = [
+      ...history.slice(-6),
+      { role: "user", parts: [{ text: `${greetingInstruction}${userText}` }] },
+    ];
+
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${keys[i]}`;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            contents,
+            generationConfig: { maxOutputTokens: 250, temperature: 0.6 },
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
+          const replyText = data.candidates[0].content.parts[0].text;
+          history.push({ role: "user", parts: [{ text: userText }] });
+          history.push({ role: "model", parts: [{ text: replyText }] });
+          chatHistories.set(jid, history.slice(-8));
+          return replyText;
+        }
+      } catch (err) {
+        console.error(`Error con Gemini clave #${i + 1}:`, err.message);
+      }
     }
   }
 
@@ -171,10 +200,46 @@ async function connectToWhatsApp() {
           await sock.sendPresenceUpdate("composing", jid);
           await new Promise((r) => setTimeout(r, 2500));
 
-          const reply = await callGemini(jid, combinedText);
+          const reply = await callAI(jid, combinedText);
           if (reply) {
             await sock.sendMessage(jid, { text: reply });
             console.log(`[Respondido a ${jid}]: ${reply.slice(0, 60)}...`);
+
+            // Sincronizar en tiempo real con Supabase para que aparezca en el Panel Maestro
+            try {
+              const cleanPhone = jid.split("@")[0];
+              await fetch(`${SUPABASE_URL}/rest/v1/kora_wa_messages`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  apikey: SUPABASE_KEY,
+                  Authorization: `Bearer ${SUPABASE_KEY}`,
+                  Prefer: "return=minimal",
+                },
+                body: JSON.stringify([
+                  {
+                    from_phone: cleanPhone,
+                    from_name: `WhatsApp (+${cleanPhone})`,
+                    message_text: combinedText,
+                    direction: "inbound",
+                    status: "bot_handled",
+                    bot_handled: true,
+                    created_at: new Date().toISOString(),
+                  },
+                  {
+                    from_phone: cleanPhone,
+                    from_name: "Kora Studio (Bot)",
+                    message_text: reply,
+                    direction: "outbound",
+                    status: "sent",
+                    bot_handled: true,
+                    created_at: new Date().toISOString(),
+                  },
+                ]),
+              });
+            } catch (syncErr) {
+              // Silencioso si no hay internet hacia Supabase
+            }
           }
           await sock.sendPresenceUpdate("paused", jid);
         } catch (err) {
