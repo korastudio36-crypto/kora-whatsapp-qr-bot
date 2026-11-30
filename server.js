@@ -18,14 +18,19 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 const SYSTEM_PROMPT =
   process.env.SYSTEM_PROMPT ||
-  "Eres el asistente virtual oficial de atención al cliente de Kora Studio. Eres amable, profesional y resuelves consultas de clientes para cerrar ventas o citas. Si piden precios o catálogo, bríndales la información con entusiasmo.";
+  "Eres el asistente virtual oficial de atención al cliente de Kora Studio. Eres amable, profesional y resuelves consultas de clientes para cerrar ventas o citas. Si piden precios o catálogo, bríndales la información con entusiasmo. Nunca repitas el saludo si ya saludaste antes en la conversación.";
 
 let qrCodeDataURL = "";
 let isConnected = false;
 let userPhone = "";
 let sock = null;
 
-// Saludo según hora local
+// Historial de conversación por chat (para que la IA continúe el hilo y no repita saludos)
+const chatHistories = new Map();
+// Buffer de mensajes para agrupar mensajes seguidos del mismo cliente (Anti-Spam / Debounce)
+const pendingMessages = new Map();
+const pendingTimers = new Map();
+
 function getGreeting() {
   const h = new Date().getHours();
   if (h >= 5 && h < 12) return "¡Buenos días!";
@@ -33,17 +38,26 @@ function getGreeting() {
   return "¡Buenas noches!";
 }
 
-const repliedChats = new Set();
-
-async function callGemini(userText, isFirstMessage = false) {
+async function callGemini(jid, userText) {
   if (!GEMINI_API_KEY) {
-    return `${isFirstMessage ? getGreeting() + " " : ""}¡Hola! Gracias por comunicarte con nosotros. ¿En qué podemos ayudarte hoy?`;
+    console.error("⚠️ FALTA GEMINI_API_KEY en Render Environment Variables");
+    return null;
   }
 
-  const greetingPrefix = isFirstMessage ? getGreeting() : "";
-  const instruction = greetingPrefix
-    ? `[INSTRUCCIÓN OBLIGATORIA: Es el primer mensaje del cliente. Inicia tu respuesta exactamente con "${greetingPrefix}" y engancha de forma agradable al cliente.]\n`
-    : "";
+  const history = chatHistories.get(jid) || [];
+  const isFirst = history.length === 0;
+
+  const greetingInstruction = isFirst
+    ? `[INSTRUCCIÓN PRIMER MENSAJE]: Inicia tu respuesta exactamente con "${getGreeting()}" y engancha amablemente al cliente.\n`
+    : `[INSTRUCCIÓN DE CONTINUIDAD]: Ya saludaste antes. NO vuelvas a decir Hola ni Buenos días/tardes/noches. Continúa la conversación de forma natural.\n`;
+
+  const contents = [
+    ...history.slice(-8),
+    {
+      role: "user",
+      parts: [{ text: `${greetingInstruction}${userText}` }],
+    },
+  ];
 
   try {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY.trim()}`;
@@ -52,22 +66,25 @@ async function callGemini(userText, isFirstMessage = false) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: `${instruction}Mensaje del cliente: ${userText}` }],
-          },
-        ],
+        contents,
       }),
     });
     const data = await res.json();
-    return (
-      data.candidates?.[0]?.content?.parts?.[0]?.text ||
-      "¡Hola! Recibimos tu mensaje con gusto. ¿En qué podemos asesorarte?"
-    );
+    if (!res.ok) {
+      console.error("Error respuesta Gemini:", data.error?.message || res.status);
+      return null;
+    }
+
+    const replyText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (replyText) {
+      history.push({ role: "user", parts: [{ text: userText }] });
+      history.push({ role: "model", parts: [{ text: replyText }] });
+      chatHistories.set(jid, history.slice(-10));
+    }
+    return replyText || null;
   } catch (err) {
-    console.error("Error en Gemini API:", err.message);
-    return "¡Hola! Gracias por contactarnos, en breve te brindamos todos los detalles.";
+    console.error("Error de red en Gemini API:", err.message);
+    return null;
   }
 }
 
@@ -108,7 +125,7 @@ async function connectToWhatsApp() {
       isConnected = true;
       qrCodeDataURL = "";
       userPhone = sock.user?.id ? sock.user.id.split(":")[0] : "Conectado";
-      console.log(" WhatsApp Conectado 24/7 con éxito como:", userPhone);
+      console.log("WhatsApp Conectado 24/7 con éxito como:", userPhone);
     }
   });
 
@@ -117,7 +134,7 @@ async function connectToWhatsApp() {
     for (const msg of m.messages) {
       if (msg.key.fromMe) continue;
       const jid = msg.key.remoteJid;
-      if (!jid || jid.endsWith("@g.us")) continue; // Ignorar grupos por defecto
+      if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast") continue;
 
       const text =
         msg.message?.conversation ||
@@ -125,27 +142,45 @@ async function connectToWhatsApp() {
         "";
       if (!text.trim()) continue;
 
-      const isFirst = !repliedChats.has(jid);
-      repliedChats.add(jid);
-
       console.log(`[Mensaje recibido de ${jid}]: ${text}`);
 
-      // Simular delay humano
-      await new Promise((r) => setTimeout(r, 2500));
-      await sock.sendPresenceUpdate("composing", jid);
+      // Agrupar mensajes seguidos (Debounce de 4 segundos para no responder a cada rato)
+      const prev = pendingMessages.get(jid) || [];
+      prev.push(text.trim());
+      pendingMessages.set(jid, prev);
 
-      const reply = await callGemini(text, isFirst);
+      if (pendingTimers.has(jid)) {
+        clearTimeout(pendingTimers.get(jid));
+      }
 
-      await sock.sendMessage(jid, { text: reply });
-      await sock.sendPresenceUpdate("paused", jid);
-      console.log(`[Respondido a ${jid}]: ${reply.slice(0, 50)}...`);
+      const timer = setTimeout(async () => {
+        const combinedText = (pendingMessages.get(jid) || []).join("\n");
+        pendingMessages.delete(jid);
+        pendingTimers.delete(jid);
+        if (!combinedText) return;
+
+        try {
+          await sock.sendPresenceUpdate("composing", jid);
+          await new Promise((r) => setTimeout(r, 2500));
+
+          const reply = await callGemini(jid, combinedText);
+          if (reply) {
+            await sock.sendMessage(jid, { text: reply });
+            console.log(`[Respondido a ${jid}]: ${reply.slice(0, 60)}...`);
+          }
+          await sock.sendPresenceUpdate("paused", jid);
+        } catch (err) {
+          console.error("Error enviando respuesta:", err.message);
+        }
+      }, 4000);
+
+      pendingTimers.set(jid, timer);
     }
   });
 }
 
 // ─── RUTAS DEL SERVIDOR WEB ───
 
-// 1. Endpoint para UptimeRobot (Previene que Render se duerma cada 5 min)
 app.get("/ping", (req, res) => {
   res.status(200).json({
     status: "ok",
@@ -154,7 +189,6 @@ app.get("/ping", (req, res) => {
   });
 });
 
-// 2. Panel visual con el Código QR y Estado en vivo
 app.get("/", (req, res) => {
   res.send(`
     <!DOCTYPE html>
@@ -187,7 +221,7 @@ app.get("/", (req, res) => {
         ${
           isConnected
             ? `<div class="badge connected">🟢 Conectado: +${userPhone}</div>
-               <p style="font-size:14px; color:#e4e4e7;">Tu Bot con <strong>${GEMINI_MODEL}</strong> está respondiendo chats en tiempo real sin parar.</p>
+               <p style="font-size:14px; color:#e4e4e7;">Tu Bot con <strong>${GEMINI_MODEL}</strong> está respondiendo chats en tiempo real con memoria de conversación.</p>
                <p class="info">UptimeRobot monitorea este servidor vía <code>/ping</code> para evitar que se apague.</p>`
             : qrCodeDataURL
             ? `<div class="badge waiting">🟡 Esperando Escaneo QR</div>
